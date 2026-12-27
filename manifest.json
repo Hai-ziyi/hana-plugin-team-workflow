@@ -2,8 +2,8 @@
   "manifestVersion": 1,
   "id": "team-workflow",
   "name": "Team Workflow",
-  "version": "0.1.0",
-  "description": "四角色团队工作流插件（Architect → Guardian → Coder → Ops）：慢路径双审查、快路径、三层团队记忆、对外发布/危险命令硬门、终审 pass 门槛、令牌只记位置、历史只追加。等价移植自 dsh-plugin-team-workflow，适配 Hanan agent（openhanako）。",
+  "version": "0.2.0",
+  "description": "四角色团队工作流插件（Architect → Guardian → Coder → Ops）：慢路径双审查、快路径、三层团队记忆 v2（kind/importance/key、归档、token 预算切片、紧凑分页读取）、handoff prompt 去重与 delta 省略、对外发布/危险命令硬门、终审 pass 门槛、令牌只记位置、历史只追加。等价移植自 dsh-plugin-team-workflow，适配 Hanan agent（openhanako）。",
   "trust": "full-access",
   "minAppVersion": "1.6.74-beta",
   "capabilities": ["session", "agent"],
@@ -25,6 +25,42 @@
           "maximum": 1800000,
           "title": "角色轮超时（毫秒）",
           "description": "team-workflow_handoff 阻塞等待角色整次 run 终态（agent_settled）的最大时长，范围 60000..1800000，默认 900000；超时 abort 并 fail-closed。",
+          "scope": "global"
+        },
+        "memorySliceTokens": {
+          "type": "integer",
+          "default": 1200,
+          "minimum": 300,
+          "maximum": 4000,
+          "title": "角色记忆切片 token 预算（估算）",
+          "description": "team-workflow_handoff 注入角色 system 的记忆切片预算，范围 300..4000，默认 1200。按 CJK/全角字符约 1 token/字、其它字符约 4 字符/token 的廉价启发式估算（非真实 tokenizer）；Architect 按 project 70% / consensus 30%，Guardian 与 Coder 100% 用于各自共识，Ops 按 release 55% / tokens 45%。",
+          "scope": "global"
+        },
+        "memoryReadLimit": {
+          "type": "integer",
+          "default": 20,
+          "minimum": 1,
+          "maximum": 100,
+          "title": "记忆读取默认分页条数",
+          "description": "team-workflow_read_memory 未显式传 limit 时的默认分页大小（仅作用于 project/consensus），范围 1..100，默认 20；summary 默认截断 240 字符。",
+          "scope": "global"
+        },
+        "handoffPromptWarnChars": {
+          "type": "integer",
+          "default": 12000,
+          "minimum": 2000,
+          "maximum": 50000,
+          "title": "handoff prompt 字符告警阈值",
+          "description": "team-workflow_handoff 生成的 prompt 超过该字符数时在返回结果中附带中文 promptWarn 提示，范围 2000..50000，默认 12000；不会截断 prompt。",
+          "scope": "global"
+        },
+        "roleSessionMaxTurns": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 50,
+          "title": "角色会话最大复用轮次",
+          "description": "同一个角色会话被 handoff 使用达到该轮次后，下一次 handoff 会新建角色会话（roleSessionReset=true，不复用旧会话历史；task_mode=delta 自动提升为 full），范围 0..50，默认 0（禁用重置，保持一直复用同一角色会话）。",
           "scope": "global"
         }
       }

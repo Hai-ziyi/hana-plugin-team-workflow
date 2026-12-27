@@ -17,7 +17,12 @@ import { crc32 } from 'node:zlib';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pluginDir = resolve(__dirname, '..');
 const distDir = join(pluginDir, 'dist');
-const outZip = join(distDir, 'hana-plugin-team-workflow-0.1.0.zip');
+const manifest = JSON.parse(readFileSync(join(pluginDir, 'manifest.json'), 'utf8'));
+const version = typeof manifest.version === 'string' ? manifest.version.trim() : '';
+if (!/^[0-9A-Za-z._-]+$/.test(version)) {
+  throw new Error(`pack.mjs: manifest.json version is missing or invalid: ${JSON.stringify(manifest.version)}`);
+}
+const outZip = join(distDir, `hana-plugin-team-workflow-${version}.zip`);
 
 const EXCLUDE_DIRS = new Set(['node_modules', 'dist', 'results', '.git', '.smoke-data', '.smoke-ws']);
 const EXCLUDE_FILES = new Set(['RELEASE.local.md']);

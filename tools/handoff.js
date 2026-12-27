@@ -4,28 +4,28 @@ import { join } from 'node:path';
 
 import {
   TEAM_ROLE_SET, TeamWorkflowError, assertHandoffAllowed, buildFastTaskBrief,
-  composeHandoffPrompt, extractGuardianReview, recordGuardianReview,
-  recordRoleCompletion, summarizeWorkflow,
+  composeHandoffPromptDetailed, estimateTokens, extractGuardianReview, handoffContextHashes,
+  recordGuardianReview, recordRoleCompletion, summarizeWorkflow,
 } from '../lib/workflow-core.js';
-import { loadTeamMemory, buildMemorySliceText } from '../lib/team-memory.js';
+import { buildMemorySliceText } from '../lib/team-memory.js';
 import { pendingApprovalActions, openApprovalGrants } from '../lib/team-approval.js';
 import {
-  approvalStateFor, asRecord, hitlOf, optionalString, resolveWorkspace,
-  readStateOrThrow, saveState, jsonResult, roleTimeoutOf,
+  approvalStateFor, asRecord, handoffPromptWarnCharsOf, hitlOf, memorySliceTokensOf, optionalString,
+  readStateOrThrow, roleSessionMaxTurnsOf, saveState, jsonResult, roleTimeoutOf,
 } from '../lib/tool-helpers.js';
 import { ensureRoleAgent, createRoleSession, registerRoleSession, runRoleTurn } from '../lib/role-runner.js';
 import { ROLE_DEFS } from '../lib/roles.js';
 import { writeHitl } from '../lib/store.js';
 
 export const name = 'handoff';
-export const description = 'Gate-checked handoff: runs the next role turn by driving a plugin_private role session through the public session bus, waits for its final text, then advances or returns the gate automatically (including Guardian verdict parsing). Reuses the same role session across rounds.';
+export const description = 'Gate-checked handoff: runs the next role turn by driving a plugin_private role session through the public session bus, waits for its final text, then advances or returns the gate automatically (including Guardian verdict parsing). Reuses the same role session across rounds (roleSessionMaxTurns can rotate it; delta then promotes to full). The prompt deduplicates request/background already present in TASK.md, omits unchanged context only for reused-session delta handoffs, and compacts the Guardian review. The injected role system slice contains only static norms; dynamic state travels in the handoff prompt. Returns prompt/token/slice metrics plus roleSessionReset and omittedSections.';
 export const parameters = {
   type: 'object',
   additionalProperties: false,
   properties: {
     role: { type: 'string', enum: ['architect', 'guardian', 'coder', 'ops'], description: 'Optional explicit role. It must equal the gate nextRole or the call is rejected.' },
-    task_mode: { type: 'string', enum: ['full', 'delta'], description: 'full embeds the current TASK.md (default); delta embeds task_delta and is allowed only when reusing an existing role session.' },
-    task_delta: { type: 'string', description: 'The TASK.md increment/change summary for a delta handoff.' },
+    task_mode: { type: 'string', enum: ['full', 'delta'], description: 'full embeds the current TASK.md (default); delta embeds task_delta and omits unchanged request/background/review when the same role session is reused.' },
+    task_delta: { type: 'string', description: 'The TASK.md increment/change summary for a delta handoff (or an extra note in full mode).' },
     background: { type: 'string', description: 'Additional background for this round.' },
   },
 };
@@ -34,11 +34,12 @@ function sha256Text(text) {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
-function approvedPromptContext(workspace, mainSessionId) {
-  const grants = openApprovalGrants(workspace, mainSessionId);
+function approvedPromptContext(workspace, mainSessionId, role) {
+  // Only this role's own one-shot grants are shown; unrelated roles must not
+  // see (or be prompted to retry) another role's approved command.
+  const grants = openApprovalGrants(workspace, mainSessionId, role);
   if (grants.length === 0) return '';
   return [
-    '## 已获用户一次性批准的动作',
     '以下精确命令已由主 Agent 获得 allowed-once 授权；请按你的角色职责原样重试该命令一次，不得修改命令或扩大范围。授权用后即消费。',
     ...grants.map((g) => `- ${g.label}；工具 ${g.toolName}；命令：\n${g.command}`),
   ].join('\n');
@@ -85,9 +86,25 @@ export async function execute(input, toolCtx) {
   const taskDelta = optionalString(raw, 'task_delta', 'team-workflow_handoff');
   const extraBackground = optionalString(raw, 'background', 'team-workflow_handoff');
   const existingRoleSession = state.roleSessions?.[role] ?? null;
-  if (taskMode === 'delta' && !existingRoleSession) {
+  const hasExistingRoleSession = existingRoleSession !== null
+    && typeof existingRoleSession.sessionId === 'string' && existingRoleSession.sessionId !== '';
+  if (taskMode === 'delta' && !hasExistingRoleSession) {
     throw new TeamWorkflowError('team-workflow_handoff: task_mode=delta is only allowed when reusing an existing role session. Use task_mode=full for the first handoff.', 'INVALID_HANDOFF');
   }
+
+  const [memorySliceBudget, promptWarnChars, maxRoleSessionTurns] = await Promise.all([
+    memorySliceTokensOf(toolCtx),
+    handoffPromptWarnCharsOf(toolCtx),
+    roleSessionMaxTurnsOf(toolCtx),
+  ]);
+  const priorTurns = hasExistingRoleSession && Number.isInteger(existingRoleSession.turns) && existingRoleSession.turns >= 0
+    ? existingRoleSession.turns
+    : 0;
+  const roleSessionReset = hasExistingRoleSession && maxRoleSessionTurns > 0 && priorTurns >= maxRoleSessionTurns;
+  const reuseSession = hasExistingRoleSession && !roleSessionReset;
+  // A fresh session has no old TASK.md history, so a requested delta is
+  // promoted to full; task_delta is still passed as this round's note.
+  const effectiveTaskMode = taskMode === 'delta' && !reuseSession ? 'full' : taskMode;
 
   // Resolve TASK.md (or fast brief).
   const taskFile = join(workspace, 'TASK.md');
@@ -102,19 +119,26 @@ export async function execute(input, toolCtx) {
     throw new TeamWorkflowError(`team-workflow_handoff: TASK.md is missing or empty at ${taskFile}; the Architect must create it first.`, 'MISSING_TASK_MD');
   }
 
-  const approvedContext = approvedPromptContext(workspace, state.mainSessionId);
-  const combinedBackground = [extraBackground?.trim(), approvedContext]
-    .filter((part) => part !== undefined && part !== '')
-    .join('\n\n');
-  const prompt = composeHandoffPrompt(state, role, {
+  const previousContext = reuseSession
+    ? ([...state.handoffs].reverse().find((record) => record.role === role
+      && record.contextHashes !== null && typeof record.contextHashes === 'object')?.contextHashes ?? null)
+    : null;
+  const approvedContext = approvedPromptContext(workspace, state.mainSessionId, role);
+  const composed = composeHandoffPromptDetailed(state, role, {
     taskMd,
-    taskMode,
+    taskMode: effectiveTaskMode,
     ...(taskDelta === undefined ? {} : { taskDelta }),
-    ...(combinedBackground === '' ? {} : { extraBackground: combinedBackground }),
+    ...(extraBackground === undefined || extraBackground.trim() === '' ? {} : { extraBackground }),
+    ...(approvedContext === '' ? {} : { approvedContext }),
+    ...(previousContext === null ? {} : { previousContext }),
+    reusedSession: reuseSession,
   });
+  const prompt = composed.text;
+  const omittedSections = composed.omittedSections;
+  const contextHashes = handoffContextHashes(state);
 
-  // Ensure role agent + role session (reuse across rounds).
-  let roleSession = existingRoleSession;
+  // Ensure role agent + role session (reuse across rounds unless max turns reached).
+  let roleSession = roleSessionReset ? null : existingRoleSession;
   if (!roleSession || !roleSession.sessionId) {
     const bus = toolCtx.bus;
     if (typeof bus?.request !== 'function') {
@@ -124,22 +148,50 @@ export async function execute(input, toolCtx) {
     const permissionMode = role === 'guardian' ? 'read_only' : 'operate';
     const created = await createRoleSession(bus, toolCtx.pluginId, { agentId, cwd: workspace, permissionMode });
     registerRoleSession(workspace, { role, sessionId: created.sessionId, sessionPath: created.sessionPath, agentId, mainSessionId: state.mainSessionId });
-    roleSession = { agentId, sessionId: created.sessionId, sessionPath: created.sessionPath, sessionRef: created.sessionRef };
-    state = { ...state, roleSessions: { ...(state.roleSessions || {}), [role]: roleSession } };
+    roleSession = { agentId, sessionId: created.sessionId, sessionPath: created.sessionPath, sessionRef: created.sessionRef, turns: 1 };
+  } else {
+    roleSession = { ...roleSession, turns: priorTurns + 1 };
   }
+  state = { ...state, roleSessions: { ...(state.roleSessions || {}), [role]: roleSession } };
 
+  // Static role norms only; dynamic workflow state/review/TASK.md travel in the prompt.
+  const memorySliceText = buildMemorySliceText(workspace, role, { tokenBudget: memorySliceBudget });
   const systemSlice = [
     ROLE_DEFS[role]?.systemPrompt ?? '',
-    buildMemorySliceText(workspace, role),
+    memorySliceText,
   ].filter((s) => s && s !== '');
+  const systemSliceChars = memorySliceText.length;
+  const estimatedSystemTokens = estimateTokens(systemSlice.join('\n'));
+  const estimatedSystemSliceTokens = estimateTokens(memorySliceText);
+  const promptChars = prompt.length;
+  const estimatedPromptTokens = estimateTokens(prompt);
+  const promptWarn = promptChars > promptWarnChars
+    ? `handoff prompt 为 ${promptChars} 字符，超过告警阈值 ${promptWarnChars}（约 ${estimatedPromptTokens} tokens 估算）；请检查 TASK.md 体积、角色记忆切片预算，或改用 task_mode=delta。`
+    : undefined;
+  const metrics = {
+    promptChars,
+    estimatedPromptTokens,
+    systemSliceChars,
+    estimatedSystemTokens,
+    estimatedSystemSliceTokens,
+    omittedSections,
+    memorySliceTokens: memorySliceBudget,
+    ...(promptWarn === undefined ? {} : { promptWarn }),
+  };
 
   const handoffRecord = {
     role,
     phase: state.phase,
     round: state.round,
-    taskMode,
+    taskMode: effectiveTaskMode,
     promptHash: sha256Text(prompt).slice(0, 32),
     createdAt: new Date().toISOString(),
+    contextHashes,
+    omittedSections,
+    promptChars,
+    estimatedPromptTokens,
+    roleSessionReset,
+    sessionId: roleSession.sessionId,
   };
   state = { ...state, handoffs: [...state.handoffs, handoffRecord], updatedAt: handoffRecord.createdAt };
 
@@ -169,6 +221,9 @@ export async function execute(input, toolCtx) {
       phase: next.phase,
       round: next.round,
       lastError: next.lastError,
+      roleSessionReused: reuseSession,
+      roleSessionReset,
+      ...metrics,
     });
   }
 
@@ -196,6 +251,9 @@ export async function execute(input, toolCtx) {
       phase: next.phase,
       round: next.round,
       lastError: next.lastError,
+      roleSessionReused: reuseSession,
+      roleSessionReset,
+      ...metrics,
     });
   }
 
@@ -209,7 +267,9 @@ export async function execute(input, toolCtx) {
     round: next.round,
     roundLimit: next.maxRoundsPerPhase,
     nextRole: next.nextRole,
-    roleSessionReused: existingRoleSession != null,
+    roleSessionReused: reuseSession,
+    roleSessionReset,
+    ...metrics,
     ...summarizeWorkflow(next),
     ...approvalStateFor(workspace, state.mainSessionId),
     nextStep: next.status === 'active' && next.nextRole !== null
