@@ -1,0 +1,7 @@
+node_modules/
+dist/
+test/results/
+RELEASE.local.md
+.hana/
+.DS_Store
+*.tmp

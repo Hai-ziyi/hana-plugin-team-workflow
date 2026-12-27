@@ -1,0 +1,33 @@
+{
+  "manifestVersion": 1,
+  "id": "team-workflow",
+  "name": "Team Workflow",
+  "version": "0.1.0",
+  "description": "四角色团队工作流插件（Architect → Guardian → Coder → Ops）：慢路径双审查、快路径、三层团队记忆、对外发布/危险命令硬门、终审 pass 门槛、令牌只记位置、历史只追加。等价移植自 dsh-plugin-team-workflow，适配 Hanan agent（openhanako）。",
+  "trust": "full-access",
+  "minAppVersion": "1.6.74-beta",
+  "capabilities": ["session", "agent"],
+  "contributes": {
+    "configuration": {
+      "properties": {
+        "hitl": {
+          "type": "string",
+          "enum": ["on", "off", "auto"],
+          "default": "on",
+          "title": "HITL 审批强度",
+          "description": "on=词法硬拦并等待一次性 grant；off=跳过审批层、保留终审 pass 门槛；auto=交给 Hana 原生权限管线。",
+          "scope": "global"
+        },
+        "roleTimeoutMs": {
+          "type": "integer",
+          "default": 900000,
+          "minimum": 60000,
+          "maximum": 1800000,
+          "title": "角色轮超时（毫秒）",
+          "description": "team-workflow_handoff 阻塞等待角色整次 run 终态（agent_settled）的最大时长，范围 60000..1800000，默认 900000；超时 abort 并 fail-closed。",
+          "scope": "global"
+        }
+      }
+    }
+  }
+}
